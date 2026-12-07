@@ -1436,6 +1436,13 @@ io.on("connection", function(socket) {
             stopPort();
           } // end of machine identification
 
+          // SBL TWEAK: learn the controller's report units from Grbl
+          // settings dumps ($$ is already requested on connect). $13=1
+          // means the controller reports positions in inches, not mm.
+          if (data.indexOf("$13=") === 0) {
+            status.machine.firmware.reportInches = (data.charAt(4) === "1");
+          }
+
           // Machine Feedback: Position
           if (data.indexOf("<") === 0) {
             // debug_log(' Got statusReport (Grbl & Smoothieware)')
@@ -2379,6 +2386,23 @@ function stopPort() {
   }
 }
 
+// SBL TWEAK (D. Schall): some controllers (e.g. an Inventables X-Controller
+// that has been used with Easel) are set to report positions in inches
+// (Grbl $13=1). CONTROL's position math assumes status reports are always in
+// millimeters, so with such a controller the DRO ends up 25.4x too small in
+// inch mode. When $13=1 is detected (see the serial data handler below, which
+// watches the $$ settings dumps CONTROL already requests on connect), the
+// incoming report values are scaled back to millimeters here so that every
+// downstream calculation stays correct.
+function scaleReportToMm(values) {
+  // Only X/Y/Z (the first three values) are linear axes. A 4th (rotary) axis
+  // reports in degrees regardless of $13 and must not be scaled.
+  for (var i = 0; i < Math.min(3, values.length); i++) {
+    values[i] = (parseFloat(values[i]) * 25.4).toString();
+  }
+  return values;
+}
+
 function parseFeedback(data) {
   //debug_log(data)
   var state = data.substring(1, data.search(/(,|\|)/));
@@ -2403,6 +2427,9 @@ function parseFeedback(data) {
     var wco;
     if (startWCO > 4) {
       wco = data.replace(">", "").substr(startWCO).split(/,|\|/, 4);
+    }
+    if (Array.isArray(wco) && status.machine.firmware.reportInches) {
+      wco = scaleReportToMm(wco);
     }
     if (Array.isArray(wco)) {
       xOffset = parseFloat(wco[0]).toFixed(config.posDecimals);
@@ -2432,6 +2459,14 @@ function parseFeedback(data) {
     if (startMPos > 5) {
       var mPosLen = data.substr(startMPos).search(/>|\|/);
       mPos = data.substr(startMPos, mPosLen).split(/,/);
+    }
+    if (status.machine.firmware.reportInches) {
+      if (Array.isArray(wPos)) {
+        wPos = scaleReportToMm(wPos);
+      }
+      if (Array.isArray(mPos)) {
+        mPos = scaleReportToMm(mPos);
+      }
     }
     // If we got a WPOS
     if (Array.isArray(wPos)) {
@@ -2520,6 +2555,10 @@ function parseFeedback(data) {
     if (Array.isArray(fs)) {
       if (fs[0]) {
         status.machine.overrides.realFeed = parseInt(fs[0]);
+        if (status.machine.firmware.reportInches) {
+          // $13=1 also reports feed in in/min; CONTROL stores it as mm/min
+          status.machine.overrides.realFeed = Math.round(status.machine.overrides.realFeed * 25.4);
+        }
       }
       if (fs[1]) {
         status.machine.overrides.realSpindle = parseInt(fs[1]);
@@ -2535,6 +2574,9 @@ function parseFeedback(data) {
     if (Array.isArray(f)) {
       if (f[0]) {
         status.machine.overrides.realFeed = parseInt(f[0]);
+        if (status.machine.firmware.reportInches) {
+          status.machine.overrides.realFeed = Math.round(status.machine.overrides.realFeed * 25.4);
+        }
       }
     }
   }
