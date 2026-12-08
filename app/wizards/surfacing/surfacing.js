@@ -2,6 +2,16 @@ var surfacingWizardTemplate = `
     <form>
       <div class="row mb-2">
         <div class="cell-sm-7">
+          <div class="row mb-2 pb-2 border-bottom bd-gray">
+            <label class="cell-sm-6">Units</label>
+            <div class="cell-sm-6">
+              <select id="surfaceUnits" data-role="input" data-clear-button="false" onchange="surfUnitsChanged()">
+                <option value="mm" selected>Millimeters</option>
+                <option value="in">Inches</option>
+              </select>
+            </div>
+          </div>
+
           <div class="row mb-2">
             <label class="cell-sm-6">Surfacing Bit Diameter</label>
             <div class="cell-sm-6">
@@ -109,6 +119,59 @@ var surfacingWizardTemplate = `
       </div>
     </form>`
 
+var surfCurrentUnits = "mm";
+var surfLengthFields = ["#surfaceDiameter", "#surfaceX", "#surfaceY", "#surfaceDepth", "#surfaceFinalDepth"];
+
+function surfFmt(v, dec) {
+  var s = v.toFixed(dec);
+  if (s.indexOf(".") > -1) {
+    s = s.replace(/0+$/, "").replace(/\.$/, "");
+  }
+  return (s === "" || s === "-") ? "0" : s;
+}
+
+function surfSetAppend(sel, txt) {
+  var wrap = $(sel).closest(".input");
+  var done = false;
+  wrap.find(".append").each(function() {
+    var spans = $(this).find("span");
+    if (spans.length) { spans.first().text(txt); } else { $(this).text(txt); }
+    done = true;
+  });
+  if (!done) {
+    wrap.find("*").filter(function() {
+      var t = $(this).text().trim();
+      return t == "mm" || t == "in" || t == "mm/min" || t == "in/min";
+    }).last().text(txt);
+  }
+}
+
+function surfSetUnitLabels() {
+  var len = surfCurrentUnits == "in" ? "in" : "mm";
+  var feed = surfCurrentUnits == "in" ? "in/min" : "mm/min";
+  for (var i = 0; i < surfLengthFields.length; i++) {
+    surfSetAppend(surfLengthFields[i], len);
+  }
+  surfSetAppend("#surfaceFeedrate", feed);
+}
+
+function surfUnitsChanged() {
+  var newUnits = $("#surfaceUnits").val();
+  if (newUnits == surfCurrentUnits) {
+    return;
+  }
+  var factor = newUnits == "in" ? (1 / 25.4) : 25.4;
+  var fields = surfLengthFields.concat(["#surfaceFeedrate"]);
+  for (var i = 0; i < fields.length; i++) {
+    var v = parseFloat($(fields[i]).val());
+    if (isFinite(v)) {
+      $(fields[i]).val(surfFmt(v * factor, fields[i] == "#surfaceFeedrate" ? 2 : 3));
+    }
+  }
+  surfCurrentUnits = newUnits;
+  surfSetUnitLabels();
+}
+
 function populateSurfaceToolForm() {
   $("#gcode").empty();
 
@@ -187,6 +250,17 @@ function populateSurfaceToolForm() {
     $('#surfaceDirection').val(data.surfaceDirection); // Restore surface direction
   }
 
+  // Values above are canonical millimeters; convert the display if the
+  // last-used unit was inches.
+  surfCurrentUnits = "mm";
+  surfSetUnitLabels();
+  if (data.surfaceUnits == "in") {
+    $('#surfaceUnits').val("in");
+    surfUnitsChanged();
+  } else {
+    $('#surfaceUnits').val("mm");
+  }
+
 }
 
 function createSurfaceGcode() {
@@ -204,6 +278,18 @@ function createSurfaceGcode() {
     surfaceFraming: $('#surfaceFraming').val(),
     surfaceDirection: $('#surfaceDirection').val() // New dropdown value
   };
+
+  // The form may be showing inches; everything below (and the saved
+  // last-used values) works in canonical millimeters.
+  data.surfaceUnits = surfCurrentUnits;
+  if (surfCurrentUnits == "in") {
+    data.surfaceDiameter = parseFloat(data.surfaceDiameter) * 25.4;
+    data.surfaceFeedrate = Math.round(parseFloat(data.surfaceFeedrate) * 25.4);
+    data.surfaceX = parseFloat(data.surfaceX) * 25.4;
+    data.surfaceY = parseFloat(data.surfaceY) * 25.4;
+    data.surfaceDepth = data.surfaceDepth * 25.4;
+    data.surfaceFinalDepth = data.surfaceFinalDepth * 25.4;
+  }
 
   console.log(data);
 
