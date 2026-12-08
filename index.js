@@ -294,6 +294,259 @@ if (isElectron()) {
 } else {
   var uploadsDir = process.env.APPDATA || (process.platform == 'darwin' ? process.env.HOME + 'Library/Preferences' : '/var/local')
 }
+
+// ---------------------------------------------------------------------------
+// E-Stop Job Resume — contributed by Dennis Schall (Struck by Lightning
+// Designs), https://github.com/struckbylightningpa-creator
+// While a job runs, the queued G-code and the count of CONFIRMED EXECUTED
+// lines (sent minus still buffered in Grbl) are banked to disk. An e-stop,
+// a crash, or a power cut can no longer take the job with it: afterwards
+// the operator homes the machine, re-zeros (e.g. a fresh bit), and resumes
+// from the last safe retract with the modal state rebuilt. Re-entry moves
+// X, then Y, then Z — axis by axis, never a diagonal sweep.
+// ---------------------------------------------------------------------------
+var resumeEngine = null;
+try {
+  resumeEngine = require('./resume-engine.js');
+} catch (resumeEngineErr) {
+  debug_log('E-Stop Job Resume engine unavailable: ' + resumeEngineErr.message);
+}
+var resumeStateDir = isElectron() ? electronApp.getPath('userData') : (process.env.APPDATA || process.env.HOME || '/tmp');
+var resumeStateFile = path.join(resumeStateDir, 'job-resume-state.json');
+var resumeQueueFile = path.join(resumeStateDir, 'job-resume-queue.txt');
+var resumeJobMeta = null; // {fileName, total, startedAt} for the job being captured
+var resumeRestored = false;
+
+function resumeExecutedPointer() {
+  var n = queuePointer - sentBuffer.length;
+  return n > 0 ? n : 0;
+}
+
+
+// Atomic file write for the resume bank (hardened Dec 7 2026, Dennis's
+// power-outage scenario): write the full contents to a temp file in the
+// same folder, then rename it over the real file. A power cut can leave
+// the old file or the new file, never a torn half of each -- the rename
+// is a single filesystem operation.
+function resumeWriteFileAtomic(file, data, syncWrite) {
+  var tmpFile = file + '.tmp';
+  if (syncWrite) {
+    fs.writeFileSync(tmpFile, data);
+    fs.renameSync(tmpFile, file);
+  } else {
+    fs.writeFile(tmpFile, data, function(writeErr) {
+      if (writeErr) {
+        return;
+      }
+      fs.rename(tmpFile, file, function() {});
+    });
+  }
+}
+
+function resumeWriteState(syncWrite) {
+  if (!resumeJobMeta) {
+    return;
+  }
+  // The banked executed count is MONOTONIC (bug found live by Dennis
+  // Schall, Dec 7 2026): when an e-stop drops the serial port, CONTROL
+  // zeroes queuePointer and sentBuffer, so a state write landing after
+  // the drop would bank 0 over the true stop line and the resume would
+  // restart the job from the top. Never write a lower executed count
+  // than the highest one already banked for this job.
+  var pointer = resumeExecutedPointer();
+  if (typeof resumeJobMeta.maxExecuted !== 'number') {
+    resumeJobMeta.maxExecuted = 0;
+  }
+  if (pointer < resumeJobMeta.maxExecuted) {
+    pointer = resumeJobMeta.maxExecuted;
+  } else {
+    resumeJobMeta.maxExecuted = pointer;
+  }
+  var state = {
+    fileName: resumeJobMeta.fileName,
+    total: resumeJobMeta.total,
+    sentPointer: queuePointer,
+    executedPointer: pointer,
+    startedAt: resumeJobMeta.startedAt,
+    updatedAt: new Date().getTime(),
+    finished: false
+  };
+  status.comms.resumeAvailable = true;
+  status.comms.resumeFileName = state.fileName;
+  status.comms.resumeExecuted = state.executedPointer;
+  status.comms.resumeTotal = state.total;
+  try {
+    resumeWriteFileAtomic(resumeStateFile, JSON.stringify(state), syncWrite);
+  } catch (resumeWriteErr) {
+    debug_log('E-Stop Job Resume: state write failed: ' + resumeWriteErr.message);
+  }
+}
+
+function resumeCaptureStart(object) {
+  if (!resumeEngine) {
+    return;
+  }
+  resumeJobMeta = {
+    fileName: object.fileName || 'job',
+    total: gcodeQueue.length,
+    startedAt: new Date().getTime(),
+    maxExecuted: 0
+  };
+  try {
+    resumeWriteFileAtomic(resumeQueueFile, gcodeQueue.join('\n'), true);
+  } catch (resumeQueueErr) {
+    debug_log('E-Stop Job Resume: queue snapshot failed: ' + resumeQueueErr.message);
+  }
+  resumeWriteState(true);
+  debug_log('E-Stop Job Resume: capturing ' + resumeJobMeta.fileName + ' (' + resumeJobMeta.total + ' lines)');
+}
+
+function resumeCaptureProgress() {
+  // Only bank progress while a job is actually running (connectionStatus
+  // 3). After an e-stop drops the port the status leaves 3 and CONTROL
+  // zeroes its queue counters; a progress write then would bank garbage.
+  // The monotonic guard in resumeWriteState is the second line of defence.
+  if (!status || !status.comms || status.comms.connectionStatus !== 3) {
+    return;
+  }
+  resumeWriteState(false);
+}
+
+function resumeCaptureFinal() {
+  // Called before the queue is dumped (stop / clear alarm): bank the exact
+  // executed count synchronously so the e-stop record is never lost.
+  resumeWriteState(true);
+}
+
+function resumeCaptureClear() {
+  resumeJobMeta = null;
+  status.comms.resumeAvailable = false;
+  try {
+    if (fs.existsSync(resumeStateFile)) {
+      fs.unlinkSync(resumeStateFile);
+    }
+    if (fs.existsSync(resumeQueueFile)) {
+      fs.unlinkSync(resumeQueueFile);
+    }
+  } catch (resumeClearErr) {
+    debug_log('E-Stop Job Resume: clear failed: ' + resumeClearErr.message);
+  }
+}
+
+function resumeRestoreAvailability() {
+  // Once per run: if a previous session banked an unfinished job (the app
+  // or the machine died mid-job), offer it for resume in this session too.
+  if (resumeRestored) {
+    return;
+  }
+  resumeRestored = true;
+  if (!resumeEngine) {
+    return;
+  }
+  try {
+    if (fs.existsSync(resumeStateFile) && fs.existsSync(resumeQueueFile)) {
+      var savedResume = JSON.parse(fs.readFileSync(resumeStateFile, 'utf8'));
+      if (savedResume && !savedResume.finished && savedResume.executedPointer > 0 && savedResume.executedPointer < savedResume.total) {
+        status.comms.resumeAvailable = true;
+        status.comms.resumeFileName = savedResume.fileName;
+        status.comms.resumeExecuted = savedResume.executedPointer;
+        status.comms.resumeTotal = savedResume.total;
+        debug_log('E-Stop Job Resume: interrupted job available: ' + savedResume.fileName + ' at line ' + savedResume.executedPointer + ' of ' + savedResume.total);
+      }
+    }
+  } catch (resumeRestoreErr) {
+    debug_log('E-Stop Job Resume: restore check failed: ' + resumeRestoreErr.message);
+  }
+}
+
+function resumeEmitInfo(text) {
+  io.sockets.emit('data', {
+    'command': '[job resume]',
+    'response': text,
+    'type': 'info'
+  });
+}
+
+function resumeLastJob(requestedLine) {
+  if (!resumeEngine) {
+    resumeEmitInfo('Job resume is unavailable (resume-engine.js missing).');
+    return;
+  }
+  if (status.comms.connectionStatus === 3) {
+    resumeEmitInfo('A job is already running — stop it before resuming another.');
+    return;
+  }
+  if (status.comms.connectionStatus < 1) {
+    resumeEmitInfo('Not connected to a machine — connect first, then resume.');
+    return;
+  }
+  var savedResume;
+  var savedLines;
+  try {
+    savedResume = JSON.parse(fs.readFileSync(resumeStateFile, 'utf8'));
+    savedLines = fs.readFileSync(resumeQueueFile, 'utf8').split('\n');
+  } catch (resumeReadErr) {
+    resumeEmitInfo('No interrupted job was found to resume.');
+    return;
+  }
+  if (!savedResume || savedResume.finished || !savedLines.length) {
+    resumeEmitInfo('No interrupted job was found to resume.');
+    return;
+  }
+  // The operator may type a line number in the Resume dialog to pick the
+  // pickup point themselves (Dennis's spec). It is clamped to the file and
+  // never past the recorded stop point: the controller may not have cut
+  // beyond it, so resuming past it could skip uncut material.
+  var stopPointer = savedResume.executedPointer;
+  if (typeof requestedLine === 'number' && isFinite(requestedLine)) {
+    var clampedLine = Math.max(0, Math.min(Math.floor(requestedLine), savedResume.executedPointer, savedLines.length));
+    if (clampedLine !== stopPointer) {
+      resumeEmitInfo('Resume line set by operator: line ' + clampedLine + ' (recorded stop point was line ' + savedResume.executedPointer + ').');
+    }
+    stopPointer = clampedLine;
+  }
+  var plan = resumeEngine.buildResumePlan(savedLines, stopPointer);
+  gcodeQueue.length = 0;
+  queuePointer = 0;
+  sentBuffer.length = 0;
+  for (var p = 0; p < plan.preamble.length; p++) {
+    addQToEnd(plan.preamble[p]);
+  }
+  for (var i = plan.restartIndex; i < savedLines.length; i++) {
+    if (savedLines[i].length > 0) {
+      addQToEnd(savedLines[i]);
+    }
+  }
+  jobStartTime = new Date().getTime();
+  // Re-capture the resumed job so progress banking and the completion
+  // clear keep working exactly as for a fresh job.
+  resumeJobMeta = {
+    fileName: savedResume.fileName + ' (resumed)',
+    total: gcodeQueue.length,
+    startedAt: jobStartTime
+  };
+  try {
+    resumeWriteFileAtomic(resumeQueueFile, gcodeQueue.join('\n'), true);
+  } catch (resumeRequeueErr) {
+    debug_log('E-Stop Job Resume: re-capture failed: ' + resumeRequeueErr.message);
+  }
+  resumeWriteState(true);
+  clearInterval(queueCounter);
+  queueCounter = setInterval(function() {
+    status.comms.queue = gcodeQueue.length - queuePointer
+    resumeCaptureProgress();
+    if (jogWindow) {
+      jogWindow.setProgressBar(queuePointer / gcodeQueue.length)
+    }
+  }, 500);
+  send1Q(); // send first line
+  status.comms.connectionStatus = 3;
+  if (plan.entryMode === 'groove') {
+    resumeEmitInfo('Resuming ' + savedResume.fileName + ': stopped at executed line ' + stopPointer + ' of ' + savedResume.total + '; no safe retract within ' + plan.retractWindow + ' lines of the pickup, so re-entering the cut groove at line ' + (plan.restartIndex + 1) + '. Make sure the machine is homed and Z is re-zeroed before the tool reaches the work.');
+  } else {
+    resumeEmitInfo('Resuming ' + savedResume.fileName + ': stopped at executed line ' + stopPointer + ' of ' + savedResume.total + '; restarting from line ' + (plan.restartIndex + 1) + ' at the last safe retract. Make sure the machine is homed and Z is re-zeroed before the tool reaches the work.');
+  }
+}
 var jobStartTime = false;
 var jobCompletedMsg = ""; // message sent when job is done
 var uploadedgcode = ""; // var to store uploaded gcode
@@ -693,6 +946,7 @@ io.on("connection", function(socket) {
   // Global Update loop
   clearInterval(frontEndUpdateLoop);
   frontEndUpdateLoop = setInterval(function() {
+    resumeRestoreAvailability();
     io.sockets.emit("status", status);
   }, 100);
 
@@ -1436,6 +1690,13 @@ io.on("connection", function(socket) {
             stopPort();
           } // end of machine identification
 
+          // SBL TWEAK: learn the controller's report units from Grbl
+          // settings dumps ($$ is already requested on connect). $13=1
+          // means the controller reports positions in inches, not mm.
+          if (data.indexOf("$13=") === 0) {
+            status.machine.firmware.reportInches = (data.charAt(4) === "1");
+          }
+
           // Machine Feedback: Position
           if (data.indexOf("<") === 0) {
             // debug_log(' Got statusReport (Grbl & Smoothieware)')
@@ -1746,6 +2007,19 @@ io.on("connection", function(socket) {
   socket.on('runJob', function(object) {
     // debug_log(data)
     runJob(object);
+  });
+
+  socket.on('resumeLastJob', function(data) {
+    // The Resume dialog may pass {lineNumber: N} when the operator typed a
+    // pickup line; a bare true / no payload resumes from the recorded stop.
+    var requestedLine = null;
+    if (data && typeof data === 'object' && data.lineNumber !== undefined && data.lineNumber !== null && data.lineNumber !== '') {
+      var parsedLine = parseInt(data.lineNumber, 10);
+      if (!isNaN(parsedLine)) {
+        requestedLine = parsedLine;
+      }
+    }
+    resumeLastJob(requestedLine);
   });
 
   socket.on('forceQueue', function(data) {
@@ -2164,6 +2438,7 @@ io.on("connection", function(socket) {
           io.sockets.emit('data', output);
           break;
         case 2:
+          resumeCaptureFinal(); // E-Stop Job Resume: bank the executed line count before the queue is dumped
           debug_log('Emptying Queue');
           status.comms.queue = 0
           queuePointer = 0;
@@ -2336,10 +2611,14 @@ function runJob(object) {
         // Start interval for qCount messages to socket clients
         queueCounter = setInterval(function() {
           status.comms.queue = gcodeQueue.length - queuePointer
+          resumeCaptureProgress();
           if (jogWindow) {
             jogWindow.setProgressBar(queuePointer / gcodeQueue.length)
           }
         }, 500);
+        if (object.isJob) {
+          resumeCaptureStart(object);
+        }
         send1Q(); // send first line
         status.comms.connectionStatus = 3;
       }
@@ -2379,6 +2658,23 @@ function stopPort() {
   }
 }
 
+// SBL TWEAK (D. Schall): some controllers (e.g. an Inventables X-Controller
+// that has been used with Easel) are set to report positions in inches
+// (Grbl $13=1). CONTROL's position math assumes status reports are always in
+// millimeters, so with such a controller the DRO ends up 25.4x too small in
+// inch mode. When $13=1 is detected (see the serial data handler below, which
+// watches the $$ settings dumps CONTROL already requests on connect), the
+// incoming report values are scaled back to millimeters here so that every
+// downstream calculation stays correct.
+function scaleReportToMm(values) {
+  // Only X/Y/Z (the first three values) are linear axes. A 4th (rotary) axis
+  // reports in degrees regardless of $13 and must not be scaled.
+  for (var i = 0; i < Math.min(3, values.length); i++) {
+    values[i] = (parseFloat(values[i]) * 25.4).toString();
+  }
+  return values;
+}
+
 function parseFeedback(data) {
   //debug_log(data)
   var state = data.substring(1, data.search(/(,|\|)/));
@@ -2403,6 +2699,9 @@ function parseFeedback(data) {
     var wco;
     if (startWCO > 4) {
       wco = data.replace(">", "").substr(startWCO).split(/,|\|/, 4);
+    }
+    if (Array.isArray(wco) && status.machine.firmware.reportInches) {
+      wco = scaleReportToMm(wco);
     }
     if (Array.isArray(wco)) {
       xOffset = parseFloat(wco[0]).toFixed(config.posDecimals);
@@ -2432,6 +2731,14 @@ function parseFeedback(data) {
     if (startMPos > 5) {
       var mPosLen = data.substr(startMPos).search(/>|\|/);
       mPos = data.substr(startMPos, mPosLen).split(/,/);
+    }
+    if (status.machine.firmware.reportInches) {
+      if (Array.isArray(wPos)) {
+        wPos = scaleReportToMm(wPos);
+      }
+      if (Array.isArray(mPos)) {
+        mPos = scaleReportToMm(mPos);
+      }
     }
     // If we got a WPOS
     if (Array.isArray(wPos)) {
@@ -2520,6 +2827,10 @@ function parseFeedback(data) {
     if (Array.isArray(fs)) {
       if (fs[0]) {
         status.machine.overrides.realFeed = parseInt(fs[0]);
+        if (status.machine.firmware.reportInches) {
+          // $13=1 also reports feed in in/min; CONTROL stores it as mm/min
+          status.machine.overrides.realFeed = Math.round(status.machine.overrides.realFeed * 25.4);
+        }
       }
       if (fs[1]) {
         status.machine.overrides.realSpindle = parseInt(fs[1]);
@@ -2535,6 +2846,9 @@ function parseFeedback(data) {
     if (Array.isArray(f)) {
       if (f[0]) {
         status.machine.overrides.realFeed = parseInt(f[0]);
+        if (status.machine.firmware.reportInches) {
+          status.machine.overrides.realFeed = Math.round(status.machine.overrides.realFeed * 25.4);
+        }
       }
     }
   }
@@ -2865,6 +3179,7 @@ function send1Q() {
           jobEndTime: new Date().getTime()
         }
         io.sockets.emit('jobComplete', data);
+        resumeCaptureClear(); // E-Stop Job Resume: job finished — nothing left to resume
       } else {
         var data = {
           completed: true,
@@ -3265,6 +3580,7 @@ if (isElectron()) {
 function stop(data) {
   //data = { stop: false, jog: false, abort: true}
   if (status.comms.connectionStatus > 0) {
+    resumeCaptureFinal(); // E-Stop Job Resume: bank the executed line count before the queue is dumped
     status.comms.paused = true;
     debug_log('STOP');
     switch (status.machine.firmware.type) {

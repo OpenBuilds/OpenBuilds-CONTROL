@@ -408,6 +408,13 @@
                   <span class="caption">Stop<br>Job</span>
                 </button>
 
+                <button id="resumeJobBtn" class="ribbon-button" style="display: none;" onclick="resumeInterruptedJob()">
+                  <span class="icon">
+                    <i class="fas fa-history"></i>
+                  </span>
+                  <span class="caption">Resume<br>Job</span>
+                </button>
+
                 <div>
                   <button id="toolBtn" class="ribbon-button dropdown-toggle">
                     <span class="icon">
@@ -1464,7 +1471,10 @@
           </div>
           <div class="row">
             <div class="cell-12">
-              <div data-role="progress" id="progressbar" data-value="0"></div>
+              <div style="position: relative;">
+                <div data-role="progress" id="progressbar" data-value="0"></div>
+                <span id="progressbarLabel" style="position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; font-size: 11px; font-weight: bold; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; pointer-events: none; z-index: 5;"></span>
+              </div>
             </div>
           </div>
         </div>

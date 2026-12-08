@@ -396,6 +396,12 @@ function initSocket() {
     if (progressbar) {
       progressbar.val(donepercent);
     }
+    // Show the completion percentage as a number inside the green bar
+    // itself (requested by Dennis Schall): a bar ~77% full reads "77%".
+    var barLabel = document.getElementById('progressbarLabel');
+    if (barLabel) {
+      barLabel.textContent = (total > 0 ? Math.round(donepercent) : 0) + '%';
+    }
 
     if (total > done) {
       localStorage.setItem('gcodeLineNumber', done); //recovery line number
@@ -419,7 +425,10 @@ function initSocket() {
         $('#timeRemaining').empty();
       }
     }
-    $('#gcodesent').html("Job Queue: " + data[0]);
+    // Show the percentage LEFT as a real number next to the lines left
+    // (requested by Dennis Schall): "Job Queue: 41712 lines left (62.3% to go)"
+    var leftpercent = total > 0 ? (left / total * 100) : 0;
+    $('#gcodesent').html("Job Queue: " + data[0] + " lines left (" + leftpercent.toFixed(1) + "% to go)");
   })
 
   socket.on('toastErrorAlarm', function(data) {
@@ -592,6 +601,14 @@ function initSocket() {
       }
     }
     nostatusyet = false;
+    // E-Stop Job Resume — contributed by Dennis Schall (Struck by Lightning
+    // Designs): show the Resume Job button only while an interrupted job is
+    // banked and no job is currently running.
+    if (status.comms && status.comms.resumeAvailable && status.comms.connectionStatus != 3) {
+      $('#resumeJobBtn').show();
+    } else {
+      $('#resumeJobBtn').hide();
+    }
 
     // if (!_.isEqual(status, laststatus)) {
     if (laststatus !== undefined) {
@@ -1241,4 +1258,61 @@ function msToTime(duration) {
   seconds = (seconds < 10) ? "0" + seconds : seconds;
 
   return hours + "h" + minutes + "m";
+}
+
+// E-Stop Job Resume — contributed by Dennis Schall (Struck by Lightning
+// Designs), https://github.com/struckbylightningpa-creator
+// Asks for an explicit safety confirmation, then asks the backend to
+// resume the banked job from its last safe retract. The stop line is
+// shown in an editable box (Dennis's spec): the operator can type a
+// different line number to choose the pickup point; the backend clamps
+// it so it can never run past the recorded stop point.
+function resumeInterruptedJob() {
+  var comms = (typeof laststatus !== 'undefined' && laststatus && laststatus.comms) ? laststatus.comms : {};
+  var fileName = comms.resumeFileName || 'the interrupted job';
+  var executed = comms.resumeExecuted || 0;
+  var total = comms.resumeTotal || 0;
+  Metro.dialog.create({
+    clsDialog: 'dark',
+    title: "<i class='fas fa-history'></i> Resume interrupted job",
+    content: "<p><b>" + fileName + "</b> stopped at executed line <b>" + executed + "</b> of <b>" + total + "</b>.</p>" +
+      "<p><label for='resumeLineInput'>Pick up from line:</label> " +
+      "<input type='number' id='resumeLineInput' value='" + executed + "' min='1' max='" + executed + "' step='1' style='width: 110px;' /> " +
+      "<small>(the recorded stop line — the job restarts <b>10 lines earlier</b> than the number entered, so the tool re-cuts a short overlap instead of leaving a gap at the seam; type a lower number to back up further; it can't go past the stop line)</small></p>" +
+      "<p style='border: 2px solid #c0392b; padding: 8px;'><b>&#9888; STOP — re-home the machine before you resume.</b> After an e-stop or reset the controller has lost its position: <b>home the machine now</b> before pressing Resume Job. The pickup line on its own does not restore position — resuming without homing can send the tool to the wrong place.</p>" +
+      "<p>Before resuming, make sure:</p>" +
+      "<ul>" +
+      "<li>The machine has been <b>homed</b> after the stop / reset</li>" +
+      "<li>If you changed the tool, <b>Z is re-zeroed</b> for the new bit</li>" +
+      "<li>Your work zero (XY) is unchanged</li>" +
+      "</ul>" +
+      "<p>Resume re-enters at the <b>last safe retract</b> at or before your chosen line: spindle and feed are restored, Z lifts to the file's safe height, then it moves <b>X, then Y, then Z down</b> — axis by axis — and the program continues from there. If the pass ran a long way without lifting the tool, there may be no retract near your line; then it re-enters <b>the groove it already cut</b> at your chosen line instead, feeding Z down into the open groove rather than re-cutting the whole pass.</p>",
+    actions: [{
+        caption: "Resume Job",
+        cls: "js-dialog-close alert",
+        onclick: function() {
+          var typed = parseInt($('#resumeLineInput').val(), 10);
+          if (isNaN(typed)) {
+            typed = executed;
+          }
+          // Dennis's spec (Dec 7 2026): subtract 10 lines from the entered
+          // pickup line before planning the resume, so the restart re-cuts
+          // a short overlap. The backend then still drops back to the last
+          // safe retract at or before that line. Never below line 1, never
+          // past the recorded stop line.
+          var pickup = Math.max(1, Math.min(typed, executed) - 10);
+          socket.emit('resumeLastJob', {
+            lineNumber: pickup
+          });
+        }
+      },
+      {
+        caption: "Cancel",
+        cls: "js-dialog-close",
+        onclick: function() {
+          //
+        }
+      }
+    ]
+  });
 }
